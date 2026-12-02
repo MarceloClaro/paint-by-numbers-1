@@ -94,6 +94,13 @@ class CorIdentificada:
         return (f"CorIdentificada(numero={self.numero!r}, nome={self.nome!r}, rgb={self.rgb!r}, "
                 f"hex={self.hex!r}, cmyk={self.cmyk!r}, mistura={self.mistura!r}, percentual={self.percentual!r})")
 
+    def dosagem(self, total_ml: float = 0.0, ml_por_cor: float | None = None):
+        """Volume da cor e dos cinco componentes, na ordem C, M, Y, preto e branco."""
+        volume = total_ml * self.percentual / 100 if ml_por_cor is None else ml_por_cor
+        # Os percentuais exibidos têm uma casa decimal e podem somar 99,9 ou 100,1.
+        soma = sum(self.mistura)
+        return volume, tuple(volume * parte / soma for parte in self.mistura)
+
     def __eq__(self, other):
         if not isinstance(other, CorIdentificada):
             return NotImplemented
@@ -194,54 +201,41 @@ class Canvas:
     def generate(self):
         im_source = self.resize()
         clean_img = self.cleaning(im_source)
-        clean_img = np.array(clean_img, dtype="uint8") / 255.0
-        quantified_image, colors = self.quantification(clean_img)
-        canvas = np.ones(quantified_image.shape[:2], dtype="uint8") * 255
-
-        q8 = np.clip(np.rint(quantified_image * 255), 0, 255).astype(np.uint8)
+        q8, colors = self.quantification(clean_img)
+        canvas = np.full(q8.shape[:2], 255, dtype=np.uint8)
         total_pixels = q8.shape[0] * q8.shape[1]
         self.colormap = []
         self.palette = []
 
-        for ind, color in enumerate(colors):
-            rgb = tuple(int(round(c * 255)) for c in color)
-            rgb = tuple(min(255, max(0, v)) for v in rgb)
+        for color in colors:
+            rgb = tuple(map(int, color))
+            if rgb in self.colormap:
+                continue
+            mask = self._mask_for_color(q8, rgb)
+            pixels = cv2.countNonZero(mask)
+            if not pixels:
+                continue
             self.colormap.append(rgb)
-
-            mask = cv2.inRange(q8, np.array(rgb, dtype=np.uint8), np.array(rgb, dtype=np.uint8))
-            percentual = float(np.count_nonzero(mask)) / float(total_pixels) * 100.0
+            numero = len(self.colormap)
             self.palette.append(
                 CorIdentificada(
-                    numero=ind + 1,
+                    numero=numero,
                     nome=nome_cor_proxima(rgb),
                     rgb=rgb,
                     hex=rgb_para_hex(rgb),
                     cmyk=rgb_para_cmyk(rgb),
                     mistura=rgb_para_mistura_pintura(rgb),
-                    percentual=round(percentual, 2),
+                    percentual=100.0 * pixels / total_pixels,
                 )
             )
 
-            cnts = cv2.findContours(mask, cv2.RETR_LIST, cv2.CHAIN_APPROX_NONE)
-            cnts = cnts[0] if len(cnts) == 2 else cnts[1]
-
-            for contour in cnts:
-                area = abs(cv2.contourArea(contour))
-                _, _, width_ctr, height_ctr = cv2.boundingRect(contour)
-                if width_ctr < 10 or height_ctr < 10 or area < 100:
-                    continue
-                cv2.drawContours(canvas, [contour], -1, (0, 0, 0), 1)
-                tx, ty = self._posicao_rotulo(contour)
-                cv2.putText(
-                    canvas,
-                    str(ind + 1),
-                    (tx, ty),
-                    cv2.FONT_HERSHEY_SIMPLEX,
-                    0.45,
-                    (0, 0, 0),
-                    1,
-                    cv2.LINE_AA,
-                )
+            contornos, rotulos = self._geometria(mask, numero, True)
+            for contorno in contornos:
+                _, _, largura, altura = cv2.boundingRect(contorno)
+                if min(largura, altura) >= 10 and cv2.contourArea(contorno) >= 100:
+                    cv2.drawContours(canvas, [contorno], -1, 0, 1)
+            for x, y, escala in rotulos:
+                cv2.putText(canvas, str(numero), (x, y), cv2.FONT_HERSHEY_SIMPLEX, escala, 0, 1, cv2.LINE_AA)
 
         self.quantified_image = q8
         self.canvas = canvas
@@ -264,42 +258,71 @@ class Canvas:
         os.makedirs(self.output_dir, exist_ok=True)
 
     @staticmethod
-    def _posicao_rotulo(contour):
-        m = cv2.moments(contour)
-        if abs(m.get("m00", 0.0)) > 1e-5:
-            cx = int(m["m10"] / m["m00"])
-            cy = int(m["m01"] / m["m00"])
-            return cx - 5, cy + 5
-        x, y = contour[0][0]
-        return int(x), int(y + 10)
+    def _geometria(mask, numero, incluir_numeros):
+        contornos, hierarquia = cv2.findContours(mask, cv2.RETR_CCOMP, cv2.CHAIN_APPROX_SIMPLE)
+        rotulos = []
+        if not incluir_numeros:
+            return contornos, rotulos
+
+        for i, contorno in enumerate(contornos):
+            # Um buraco pertence a outra cor e não recebe um segundo rótulo.
+            if hierarquia[0, i, 3] != -1 or cv2.contourArea(contorno) < 100:
+                continue
+            x, y, w, h = cv2.boundingRect(contorno)
+            if min(w, h) < 10:
+                continue
+            regiao = np.zeros((h + 2, w + 2), dtype=np.uint8)
+            cv2.drawContours(regiao, contornos, i, 255, cv2.FILLED, hierarchy=hierarquia,
+                             maxLevel=1, offset=(1 - x, 1 - y))
+            regiao[1:-1, 1:-1] &= mask[y:y + h, x:x + w]
+            distancia = cv2.distanceTransform(regiao, cv2.DIST_L2, 3)
+            for escala in (0.45, 0.32):
+                (tw, th), _ = cv2.getTextSize(str(numero), cv2.FONT_HERSHEY_SIMPLEX, escala, 1)
+                # A caixa dos algarismos e sua margem precisam caber inteiras na região.
+                caixa = np.ones((th + 4, tw + 4), dtype=np.uint8)
+                candidatos = cv2.erode(regiao, caixa, borderType=cv2.BORDER_CONSTANT, borderValue=0)
+                if cv2.countNonZero(candidatos):
+                    cx, cy = cv2.minMaxLoc(distancia, mask=candidatos)[3]
+                    rotulos.append((x - 1 + cx - tw // 2, y - 1 + cy + th - th // 2, escala))
+                    break
+        return contornos, rotulos
 
     def resize(self):
         (height, width) = self.src.shape[:2]
         if height > width:
-            dim = (int(width * self.tar_width / float(height)), self.tar_width)
+            dim = (max(1, int(width * self.tar_width / float(height))), self.tar_width)
         else:
-            dim = (self.tar_width, int(height * self.tar_width / float(width)))
+            dim = (self.tar_width, max(1, int(height * self.tar_width / float(width))))
         return cv2.resize(self.src, dim, interpolation=cv2.INTER_AREA)
 
     def cleaning(self, picture):
         clean_pic = cv2.fastNlMeansDenoisingColored(picture, None, 10, 10, 7, 21)
         kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (8, 8))
-        clean_pic = cv2.morphologyEx(clean_pic, cv2.MORPH_OPEN, kernel, cv2.BORDER_REPLICATE)
-        clean_pic = cv2.morphologyEx(clean_pic, cv2.MORPH_CLOSE, kernel, cv2.BORDER_REPLICATE)
+        clean_pic = cv2.morphologyEx(clean_pic, cv2.MORPH_OPEN, kernel, borderType=cv2.BORDER_REPLICATE)
+        clean_pic = cv2.morphologyEx(clean_pic, cv2.MORPH_CLOSE, kernel, borderType=cv2.BORDER_REPLICATE)
         return clean_pic
 
     def quantification(self, picture):
         from sklearn.cluster import KMeans
-        from sklearn.utils import shuffle
 
-        width, height, dimension = tuple(picture.shape)
-        image_array = np.reshape(picture, (width * height, dimension))
-        sample_size = min(1000, len(image_array))
-        image_array_sample = shuffle(image_array, random_state=0, n_samples=sample_size)
-        kmeans = KMeans(n_clusters=self.nb_color, random_state=42, n_init=10).fit(image_array_sample)
-        labels = kmeans.predict(image_array)
-        new_img = self.recreate_image(kmeans.cluster_centers_, labels, width, height)
-        return new_img, kmeans.cluster_centers_
+        pixels = picture.reshape(-1, picture.shape[-1])
+        rng = np.random.default_rng(0)
+        indices = rng.choice(len(pixels), size=min(1000, len(pixels)), replace=False)
+        dtype = np.float64 if pixels.dtype == np.float64 else np.float32
+        sample = pixels[indices].astype(dtype)
+        distinct = len(np.unique(sample, axis=0))
+        kmeans = KMeans(n_clusters=min(self.nb_color, distinct), random_state=42, n_init=10).fit(sample)
+        centers = kmeans.cluster_centers_
+        if picture.dtype == np.uint8:
+            centers = np.clip(np.rint(centers), 0, 255).astype(np.uint8)
+
+        # Só um bloco precisa ser convertido para ponto flutuante por vez.
+        result = np.empty(pixels.shape, dtype=centers.dtype)
+        block_size = 65536
+        for start in range(0, len(pixels), block_size):
+            block = pixels[start:start + block_size].astype(dtype, copy=False)
+            result[start:start + len(block)] = centers[kmeans.predict(block)]
+        return result.reshape(picture.shape), centers
 
     @staticmethod
     def recreate_image(codebook, labels, width, height):
@@ -321,11 +344,18 @@ class Canvas:
                 )
         return self.palette
 
-    def display_colormap(self, total_ml: float | None = None, largura_cm: float | None = None, altura_cm: float | None = None, dpi: int | None = None):
+    def cor_dominante(self):
+        """Cor com mais pixels; em um empate prevalece o menor número da tela."""
+        return max(self.palette_data(), key=lambda cor: cor.percentual, default=None)
+
+    def display_colormap(self, total_ml: float | None = None, largura_cm: float | None = None,
+                         altura_cm: float | None = None, dpi: int | None = None, ml_por_cor: float | None = None):
         palette = self.palette_data()
         if not palette:
             return None
 
+        if ml_por_cor is not None:
+            total_ml = ml_por_cor * len(palette)
         show_ml = total_ml is not None and float(total_ml) > 0
         row_h = 32
         header_h = 86 if show_ml else 70
@@ -371,10 +401,13 @@ class Canvas:
             dim_txt = f"Dimensão: {float(largura_cm):.1f} x {float(altura_cm):.1f} cm"
         if show_ml:
             dim_txt += (" | " if dim_txt else "") + f"Tinta total: {float(total_ml):.1f} ml"
+        if ml_por_cor is not None:
+            dim_txt += f" ({ml_por_cor:g} ml/cor)"
+        if self.quantified_image is not None:
+            hpx, wpx = self.quantified_image.shape[:2]
+            dim_txt += (" | " if dim_txt else "") + f"{wpx}x{hpx} px"
         if dpi and largura_cm and altura_cm:
-            wpx = round(float(largura_cm) / 2.54 * int(dpi))
-            hpx = round(float(altura_cm) / 2.54 * int(dpi))
-            dim_txt += (" | " if dim_txt else "") + f"{int(dpi)} DPI ({wpx}x{hpx}px)"
+            dim_txt += f" | DPI alvo: {int(dpi)}"
         if dim_txt:
             cv2.putText(picture, dim_txt, (margin, 48), cv2.FONT_HERSHEY_SIMPLEX, 0.40, (60, 60, 60), 1, cv2.LINE_AA)
 
@@ -405,8 +438,7 @@ class Canvas:
                 "Área%": f"{cor.percentual:.1f}%",
             }
             if show_ml:
-                ml_cor = float(total_ml) * cor.percentual / 100.0
-                ml_parts = [ml_cor * m / 100.0 for m in cor.mistura]
+                ml_cor, ml_parts = cor.dosagem(total_ml, ml_por_cor)
                 values.update({
                     "mlCor": f"{ml_cor:.1f}",
                     "mlC": f"{ml_parts[0]:.1f}",
@@ -436,134 +468,61 @@ class Canvas:
     def _mask_for_color(self, q8, rgb):
         return cv2.inRange(q8, np.array(rgb, dtype=np.uint8), np.array(rgb, dtype=np.uint8))
 
-    @staticmethod
-    def _contours_to_svg_path(contours, hierarchy):
-        parts = []
-        if hierarchy is None:
-            for cnt in contours:
-                if len(cnt) < 3:
-                    continue
-                pts = cnt[:, 0, :]
-                parts.append("M " + " L ".join(f"{int(x)},{int(y)}" for x, y in pts) + " Z")
-            return " ".join(parts)
-        # hierarchy: [next, prev, first_child, parent]
-        for i, cnt in enumerate(contours):
-            if len(cnt) < 3:
-                continue
-            pts = cnt[:, 0, :]
-            parts.append("M " + " L ".join(f"{int(x)},{int(y)}" for x, y in pts) + " Z")
-        return " ".join(parts)
-
-    def color_layer_svgs(self, largura_cm: float | None = None, altura_cm: float | None = None, incluir_numeros: bool = False):
-        """Gera camadas SVG vetoriais por cor, compatíveis com corte CNC/laser.
-
-        As dimensões físicas são embutidas no SVG (mm) quando informadas.
-        """
+    def _regioes_por_cor(self, incluir_numeros, numero=None):
         if self.quantified_image is None:
             return
-        q8 = np.clip(np.rint(self.quantified_image).astype(np.int32), 0, 255).astype(np.uint8)
-        h, w = q8.shape[:2]
-        w_mm = float(largura_cm) * 10.0 if largura_cm else float(w)
-        h_mm = float(altura_cm) * 10.0 if altura_cm else float(h)
-        unit_w = "mm" if largura_cm else "px"
-        unit_h = "mm" if altura_cm else "px"
-
         for cor in self.palette_data():
-            rgb = tuple(int(v) for v in cor.rgb)
-            mask = self._mask_for_color(q8, rgb)
-            # CCOMP para preservar buracos
-            cnts, hier = cv2.findContours(mask, cv2.RETR_CCOMP, cv2.CHAIN_APPROX_SIMPLE)
-            path_d = self._contours_to_svg_path(cnts, hier)
-            hex_cor = cor.hex
-            labels = []
-            if incluir_numeros:
-                cnts2 = cv2.findContours(mask, cv2.RETR_LIST, cv2.CHAIN_APPROX_NONE)
-                cnts2 = cnts2[0] if len(cnts2) == 2 else cnts2[1]
-                for contour in cnts2:
-                    area = abs(cv2.contourArea(contour))
-                    _, _, width_ctr, height_ctr = cv2.boundingRect(contour)
-                    if width_ctr < 10 or height_ctr < 10 or area < 100:
-                        continue
-                    tx, ty = self._posicao_rotulo(contour)
-                    lumin = 0.299 * rgb[0] + 0.587 * rgb[1] + 0.114 * rgb[2]
-                    txt_color = "#FFFFFF" if lumin < 140 else "#000000"
-                    labels.append(f'<text x="{tx}" y="{ty}" font-size="12" font-family="Arial" fill="{txt_color}">{cor.numero}</text>')
+            if numero is not None and cor.numero != numero:
+                continue
+            mask = self._mask_for_color(self.quantified_image, cor.rgb)
+            contornos, rotulos = self._geometria(mask, cor.numero, incluir_numeros)
+            yield cor, mask, contornos, rotulos
 
-            svg = (
-                f'<svg xmlns="http://www.w3.org/2000/svg" width="{w_mm}{unit_w}" height="{h_mm}{unit_h}" '
-                f'viewBox="0 0 {w} {h}" shape-rendering="geometricPrecision">'
-                f'<rect width="{w}" height="{h}" fill="white"/>'
-                f'<path d="{path_d}" fill="{hex_cor}" stroke="{hex_cor}" stroke-width="0.5" fill-rule="evenodd"/>'
-                + "".join(labels) +
-                '</svg>'
-            )
-            yield {"numero": cor.numero, "nome": cor.nome, "hex": cor.hex, "rgb": rgb, "svg": svg}
-
-    def _svg_for_mask(self, mask, cor, w, h, largura_cm=None, altura_cm=None, incluir_numeros=False):
-        w_mm = float(largura_cm) * 10.0 if largura_cm else float(w)
-        h_mm = float(altura_cm) * 10.0 if altura_cm else float(h)
-        unit_w = "mm" if largura_cm else "px"
-        unit_h = "mm" if altura_cm else "px"
-        res = cv2.findContours(mask, cv2.RETR_CCOMP, cv2.CHAIN_APPROX_SIMPLE)
-        cnts, hier = (res[0], res[1]) if len(res) == 2 else (res[1], res[2])
-        path_d = self._contours_to_svg_path(cnts, hier)
-        rgb = tuple(int(v) for v in cor.rgb)
-        labels = []
-        if incluir_numeros:
-            res2 = cv2.findContours(mask.copy(), cv2.RETR_LIST, cv2.CHAIN_APPROX_NONE)
-            cnts2 = res2[0] if len(res2) == 2 else res2[1]
-            for contour in cnts2:
-                area = abs(cv2.contourArea(contour))
-                _, _, width_ctr, height_ctr = cv2.boundingRect(contour)
-                if width_ctr < 10 or height_ctr < 10 or area < 100:
-                    continue
-                tx, ty = self._posicao_rotulo(contour)
-                lumin = 0.299 * rgb[0] + 0.587 * rgb[1] + 0.114 * rgb[2]
-                txt_color = "#FFFFFF" if lumin < 140 else "#000000"
-                labels.append(f'<text x="{tx}" y="{ty}" font-size="12" font-family="Arial" fill="{txt_color}">{cor.numero}</text>')
+    @staticmethod
+    def _svg_camada(cor, forma, contornos, rotulos, largura_cm, altura_cm):
+        h, w = forma
+        largura = f"{largura_cm * 10}mm" if largura_cm else f"{w}px"
+        altura = f"{altura_cm * 10}mm" if altura_cm else f"{h}px"
+        caminhos = []
+        for contorno in contornos:
+            if len(contorno) >= 3:
+                pontos = " L ".join(f"{x},{y}" for x, y in contorno[:, 0, :])
+                caminhos.append(f"M {pontos} Z")
+        luminancia = np.dot(cor.rgb, (0.299, 0.587, 0.114))
+        tinta = "#FFFFFF" if luminancia < 140 else "#000000"
+        numeros = "".join(
+            f'<text x="{x}" y="{y}" font-size="{round(26 * escala)}" font-family="Arial" fill="{tinta}">{cor.numero}</text>'
+            for x, y, escala in rotulos
+        )
         return (
-            f'<svg xmlns="http://www.w3.org/2000/svg" width="{w_mm}{unit_w}" height="{h_mm}{unit_h}" '
+            f'<svg xmlns="http://www.w3.org/2000/svg" width="{largura}" height="{altura}" '
             f'viewBox="0 0 {w} {h}" shape-rendering="geometricPrecision">'
             f'<rect width="{w}" height="{h}" fill="white"/>'
-            f'<path d="{path_d}" fill="{cor.hex}" stroke="{cor.hex}" stroke-width="0.5" fill-rule="evenodd"/>'
-            + "".join(labels) +
-            '</svg>'
+            f'<path d="{" ".join(caminhos)}" fill="{cor.hex}" stroke="{cor.hex}" stroke-width="0.5" fill-rule="evenodd"/>'
+            f'{numeros}</svg>'
         )
 
+    def color_layer_svgs(self, largura_cm: float | None = None, altura_cm: float | None = None, incluir_numeros: bool = False):
+        """Gera camadas SVG por cor, com dimensões físicas em mm quando informadas."""
+        for cor, mask, contornos, rotulos in self._regioes_por_cor(incluir_numeros):
+            svg = self._svg_camada(cor, mask.shape, contornos, rotulos, largura_cm, altura_cm)
+            yield {"numero": cor.numero, "nome": cor.nome, "hex": cor.hex, "rgb": cor.rgb, "svg": svg}
+
     def color_layers(self, fundo: tuple[int, int, int] = (255, 255, 255), incluir_numeros: bool = True,
-                     largura_cm: float | None = None, altura_cm: float | None = None, incluir_svg: bool = False):
-        """Gera camadas separadas por cor, como mapa de camadas/topográfico.
-
-        Cada camada tem fundo branco (ou escolhido) e apenas as regiões daquela
-        cor preenchidas com a cor correspondente, opcionalmente com o número.
-        """
-        if self.quantified_image is None:
-            return
-        q8 = np.clip(np.rint(self.quantified_image).astype(np.int32), 0, 255).astype(np.uint8)
-        h, w = q8.shape[:2]
-        for cor in self.palette_data():
-            rgb = tuple(int(v) for v in cor.rgb)
-            mask = self._mask_for_color(q8, rgb)
-            layer = np.empty((h, w, 3), dtype=np.uint8)
-            layer[:] = np.array(fundo, dtype=np.uint8)
-            layer[mask > 0] = np.array(rgb, dtype=np.uint8)
-
-            if incluir_numeros:
-                cnts = cv2.findContours(mask, cv2.RETR_LIST, cv2.CHAIN_APPROX_NONE)
-                cnts = cnts[0] if len(cnts) == 2 else cnts[1]
-                for contour in cnts:
-                    area = abs(cv2.contourArea(contour))
-                    _, _, width_ctr, height_ctr = cv2.boundingRect(contour)
-                    if width_ctr < 10 or height_ctr < 10 or area < 100:
-                        continue
-                    tx, ty = self._posicao_rotulo(contour)
-                    lumin = 0.299 * rgb[0] + 0.587 * rgb[1] + 0.114 * rgb[2]
-                    txt_color = (255, 255, 255) if lumin < 140 else (0, 0, 0)
-                    cv2.putText(layer, str(cor.numero), (tx, ty), cv2.FONT_HERSHEY_SIMPLEX, 0.45, txt_color, 1, cv2.LINE_AA)
-
-            item = {"numero": cor.numero, "nome": cor.nome, "hex": cor.hex, "rgb": rgb, "imagem": layer}
+                     largura_cm: float | None = None, altura_cm: float | None = None, incluir_svg: bool = False,
+                     numero: int | None = None):
+        """Gera todas as camadas ou apenas a cor selecionada para visualização e download."""
+        for cor, mask, contornos, rotulos in self._regioes_por_cor(incluir_numeros, numero):
+            layer = np.empty((*mask.shape, 3), dtype=np.uint8)
+            layer[:] = fundo
+            layer[mask > 0] = cor.rgb
+            luminancia = np.dot(cor.rgb, (0.299, 0.587, 0.114))
+            tinta = (255, 255, 255) if luminancia < 140 else (0, 0, 0)
+            for x, y, escala in rotulos:
+                cv2.putText(layer, str(cor.numero), (x, y), cv2.FONT_HERSHEY_SIMPLEX, escala, tinta, 1, cv2.LINE_AA)
+            item = {"numero": cor.numero, "nome": cor.nome, "hex": cor.hex, "rgb": cor.rgb, "imagem": layer}
             if incluir_svg:
-                item["svg"] = self._svg_for_mask(mask, cor, w, h, largura_cm=largura_cm, altura_cm=altura_cm, incluir_numeros=incluir_numeros)
+                item["svg"] = self._svg_camada(cor, mask.shape, contornos, rotulos, largura_cm, altura_cm)
             yield item
 
     def plot_figure(self, image, title):

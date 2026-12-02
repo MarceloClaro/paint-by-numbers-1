@@ -26,6 +26,20 @@ O projeto inclui:
 - Exportação de resultados em PNG e paleta em CSV (no app Streamlit).
 - **Camadas separadas por cor** (mapa de camadas/topográfico), com download por camada em **PNG** e **SVG vetorial** (dimensões físicas em mm para CNC/laser).
 
+### Recursos incorporados do projeto de Marcelo Claro
+
+| Recurso | Como usar |
+| --- | --- |
+| Volume fixo de tinta por cor | Em **Preparo da tinta acrílica**, escolha **Volume fixo por cor**. Para oito cores de 25 ml, o preparo total é de 200 ml. A tabela, o CSV, a paleta PNG e o PDF usam a mesma receita de cinco componentes. |
+| Cor dominante e leitura artística | A cor dominante é a que ocupa mais pixels. Ative **Incluir leitura artística das cores** para consultar, por número, o tom de referência mais próximo entre 30 cores do catálogo, os temas de composição e as leituras do artista. |
+| Controle em pixels e DPI de origem | Selecione **Definir em pixels** para escolher o maior lado da imagem gerada. A prévia da foto informa suas dimensões e o DPI gravado no arquivo, quando disponível. |
+| Guia A4 para impressão | Em **Downloads**, clique em **Preparar relatório PDF**. O guia reúne original e referência colorida, molde numerado em página própria, paleta e dosagens. A leitura artística entra quando selecionada. O molde é ajustado à página A4. |
+| Exportação JPEG | Em **Downloads**, selecione **JPEG** para baixar a tela ou a imagem quantizada nesse formato. Para conservar as linhas sem perdas, selecione **PNG**. |
+
+O seletor aceita de 1 a 100 cores. Apenas tons presentes na imagem quantizada recebem número e tinta. Os rótulos são posicionados onde os algarismos cabem dentro de cada região. A galeria permite abrir uma camada específica ou todas. Alterar a dosagem, o formato de download ou a leitura artística aproveita a pintura já gerada.
+
+As referências RGB e a proposta de leitura simbólica vêm do catálogo de Marcelo Claro Laranjeira. Os temas descrevem possibilidades de interpretação da obra. [Projeto de origem](https://github.com/MarceloClaro/App_de_Pintura_-por_N-meros_com_K-Means/tree/202747ba3fe3d3fb42d4f13386afebad0f125f2b)
+
 ## Execução local (recomendado)
 
 > Se o Streamlit Community Cloud estiver lento ou com limite de recursos, execute localmente para usar a CPU da sua máquina.
@@ -139,6 +153,9 @@ python run.py inputs/foto.jpg 20 --largura-cm 120 --altura-cm 90 --cobertura-ml-
 
 # Usando tamanho em pixels (modo legado)
 python run.py inputs/foto.jpg 16 --tamanho 4000 --saida ./outputs
+
+# Preparar 25 ml para cada cor e gerar o guia A4 com a leitura artística
+python run.py inputs/paysage.jpg 8 --tamanho 800 --ml-por-cor 25 --pdf --leitura-artistica
 ```
 
 Argumentos:
@@ -152,9 +169,21 @@ Argumentos:
 - `--largura-cm`: largura física da pintura em cm (até 500).
 - `--altura-cm`: altura física da pintura em cm (até 500; se omitida, calcula pela proporção).
 - `--tinta-ml`: tinta total estimada em ml (se omitida e houver dimensões, calcula automaticamente pela cobertura).
+- `--ml-por-cor` prepara o mesmo volume para cada cor gerada. Escolha esse modo ou `--tinta-ml`.
+- `--pdf` grava o guia A4 na pasta de saída.
+- `--leitura-artistica` exibe os temas do catálogo no terminal e os inclui no PDF quando solicitado.
 - `--dpi`: resolução usada para calcular pixels a partir do tamanho físico (padrão: 150).
 - `--cobertura-ml-m2`: cobertura acrílica em ml/m² por demão (padrão: 150).
 - `--demoas`: número de demãos (padrão: 1).
+
+### Testes
+
+Com as dependências do projeto instaladas, execute:
+
+```bash
+python -m pip install pypdf
+python -m unittest discover -s tests -v
+```
 
 ## Deploy no Streamlit Community Cloud
 
@@ -173,6 +202,7 @@ O repositório está preparado para [Streamlit Community Cloud](https://share.st
 - `*-paleta.png`: paleta de cores identificada.
 - `*-paleta.csv`: paleta com cores, mistura CMYKW, ml por componente e dimensões.
 - `*-camada-NN.png` / `*-camada-NN.svg`: camadas separadas por cor (SVG com dimensões físicas em mm para CNC/laser).
+- `*-guia.pdf` reúne a referência de cores, o molde e as receitas de tinta.
 
 ## Estrutura
 
