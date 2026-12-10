@@ -1,263 +1,232 @@
 #!/usr/bin/env python3
-# -*- coding: utf-8 -*-
 """Aplicativo Streamlit para gerar pintura por números com paleta identificada."""
 
-from __future__ import annotations
-
+import hashlib
 import io
+import math
+from pathlib import Path
 
 import cv2
 import numpy as np
 import streamlit as st
-from PIL import Image
+from PIL import Image, ImageOps, UnidentifiedImageError
 
 from canvas import Canvas
+from exportacao import bytes_imagem, csv_paleta, relatorio_pdf
+from paleta_artistica import LEITURAS, referencia_proxima
+
+
+def previa(imagem, max_lado=1200):
+    h, w = imagem.shape[:2]
+    escala = max_lado / max(h, w)
+    if escala >= 1:
+        return imagem
+    return cv2.resize(imagem, (max(1, round(w * escala)), max(1, round(h * escala))),
+                      interpolation=cv2.INTER_AREA)
+
+
+def abrir_imagem(dados):
+    with Image.open(io.BytesIO(dados)) as original:
+        resolucao = original.info.get("dpi")
+        dpi_origem = None
+        if isinstance(resolucao, (list, tuple)) and len(resolucao) == 2:
+            x, y = map(float, resolucao)
+            if math.isfinite(x) and math.isfinite(y) and min(x, y) > 0:
+                dpi_origem = (y, x) if original.getexif().get(274) in (5, 6, 7, 8) else (x, y)
+        imagem = ImageOps.exif_transpose(original).convert("RGB")
+        return np.asarray(imagem), dpi_origem
+
 
 st.set_page_config(page_title="Pintura por Números", page_icon="🎨", layout="wide")
-
-st.title("🎨 Pintura por Números com Paleta de Cores Identificada")
-st.caption(
-    "Envie uma imagem, escolha a quantidade de cores e gere a tela numerada, "
-    "a imagem quantizada e a paleta com identificação de cor, HEX, RGB, CMYK, "
-    "mistura para pintura manual (Ciano, Magenta, Amarelo, Preto, Branco) e área."
-)
+st.title("Pintura por Números")
+st.caption("Transforme uma imagem em um molde numerado e prepare as tintas com a paleta de cores.")
 
 with st.sidebar:
     st.header("Configurações")
     arquivo = st.file_uploader("Imagem de entrada", type=["jpg", "jpeg", "png", "webp"])
-    nb_cores = st.slider("Número de cores", min_value=2, max_value=50, value=12, step=1)
+    nb_cores = st.slider("Número de cores", 1, 100, 12)
 
-    # Lê proporção da imagem enviada para recalcular altura automaticamente
-    proporcao_img = None
-    if arquivo is not None:
-        try:
-            _img_tmp = Image.open(arquivo)
-            _w_tmp, _h_tmp = _img_tmp.size
-            if _w_tmp > 0:
-                proporcao_img = _h_tmp / _w_tmp
-            arquivo.seek(0)
-        except Exception:
-            proporcao_img = None
+imagem = None
+dpi_origem = None
+if arquivo is not None:
+    dados = arquivo.getvalue()
+    try:
+        imagem, dpi_origem = abrir_imagem(dados)
+    except (OSError, ValueError, TypeError, UnidentifiedImageError, Image.DecompressionBombError):
+        st.session_state.pop("pintura", None)
+        st.session_state.pop("pdf_pintura", None)
+        st.error("Não foi possível ler a imagem. Envie um arquivo JPG, PNG ou WebP válido.")
+        st.stop()
 
+with st.sidebar:
     st.subheader("Dimensões físicas da tela")
-    manter_proporcao = st.checkbox("Manter proporção da imagem", value=True, key="manter_proporcao")
-    largura_cm = st.number_input("Largura (cm)", min_value=10.0, max_value=500.0, value=120.0, step=1.0, key="largura_cm")
-
-    if "altura_cm_manual" not in st.session_state:
-        st.session_state["altura_cm_manual"] = 90.0
-
+    manter_proporcao = st.checkbox("Manter proporção da imagem", value=True)
+    largura_cm = st.number_input("Largura (cm)", 10.0, 500.0, 120.0, step=1.0)
     if manter_proporcao:
-        if proporcao_img:
-            altura_calc = max(10.0, min(500.0, float(st.session_state["largura_cm"]) * proporcao_img))
-        else:
-            altura_calc = float(st.session_state.get("altura_cm_manual", 90.0))
-        altura_cm_input = st.number_input(
-            "Altura (cm) — calculada automaticamente",
-            min_value=10.0,
-            max_value=500.0,
-            value=round(altura_calc, 1),
-            step=1.0,
-            disabled=True,
-            help="Recalculada automaticamente ao alterar a largura com base na proporção da imagem. Carregue uma imagem para cálculo automático.",
-        )
-        st.session_state["altura_cm"] = round(float(altura_cm_input), 1)
+        altura_cm = 90.0 if imagem is None else largura_cm * imagem.shape[0] / imagem.shape[1]
+        if altura_cm > 500:
+            altura_cm = 500.0
+            largura_cm = altura_cm * imagem.shape[1] / imagem.shape[0]
+            st.caption(f"Largura ajustada para {largura_cm:.2f} cm para respeitar a altura máxima de 500 cm.")
+        st.write(f"Altura proporcional: **{altura_cm:.2f} cm**")
     else:
-        altura_cm_input = st.number_input(
-            "Altura (cm)",
-            min_value=10.0,
-            max_value=500.0,
-            step=1.0,
-            key="altura_cm_manual",
-            disabled=False,
-            help="Edite manualmente ou ative 'Manter proporção da imagem' para cálculo automático.",
-        )
-        st.session_state["altura_cm"] = float(st.session_state["altura_cm_manual"])
-    dpi = st.select_slider("Resolução de saída (DPI)", options=[72, 96, 150, 200, 300], value=150)
+        altura_cm = st.number_input("Altura (cm)", 10.0, 500.0, 90.0, step=1.0)
 
-    st.subheader("Tinta acrílica (estimativa)")
-    cobertura_ml_m2 = st.number_input("Cobertura acrílica (ml/m² por demão)", min_value=50.0, max_value=500.0, value=150.0, step=10.0)
-    demaos = st.number_input("Número de demãos", min_value=1, max_value=5, value=1, step=1)
-    gerar = st.button("Gerar pintura por números", type="primary", width='stretch')
+    modo_saida = st.radio("Resolução da imagem gerada", ["Calcular por DPI", "Definir em pixels"])
+    dpi = None
+    if modo_saida == "Definir em pixels":
+        tamanho_px = st.slider("Maior lado (px)", 300, 8000, 800, step=50)
+    else:
+        dpi = st.select_slider("Resolução de saída (DPI)", options=[72, 96, 150, 200, 300], value=150)
+        solicitado = round(max(largura_cm, altura_cm) * dpi / 2.54)
+        tamanho_px = max(500, min(8000, solicitado))
+        if tamanho_px != solicitado:
+            st.caption(f"O tamanho de {solicitado} px foi ajustado para {tamanho_px} px.")
+    st.caption(f"A imagem conserva a proporção original. Maior lado da saída: {tamanho_px} px.")
 
-if not arquivo:
+    st.subheader("Preparo da tinta acrílica")
+    modo_tinta = st.radio("Dosagem", ["Distribuir pela área", "Volume fixo por cor"])
+    ml_por_cor = None
+    area_cm2 = largura_cm * altura_cm
+    if modo_tinta == "Volume fixo por cor":
+        ml_por_cor = st.number_input("Volume de cada cor (ml)", 1.0, 1000.0, 50.0, step=1.0)
+        total_ml = None
+    else:
+        cobertura = st.number_input("Cobertura acrílica (ml/m² por demão)", 50.0, 500.0, 150.0, step=10.0)
+        demaos = st.number_input("Número de demãos", 1, 5, 1, step=1)
+        total_ml = area_cm2 / 10000 * cobertura * demaos
+        st.write(f"Tinta estimada: **{total_ml:.1f} ml**")
+    st.caption(f"Área da tela: {area_cm2 / 10000:.3f} m².")
+    leitura = st.checkbox("Incluir leitura artística das cores", value=False)
+    gerar = st.button("Gerar pintura por números", type="primary", disabled=imagem is None)
+
+if imagem is None:
+    st.session_state.pop("pintura", None)
+    st.session_state.pop("pdf_pintura", None)
     st.info("Carregue uma imagem na barra lateral para começar.")
     st.stop()
 
-imagem = Image.open(arquivo).convert("RGB")
-img_np = np.array(imagem)
-h_img, w_img = img_np.shape[:2]
-
-# Usa os valores atuais (altura já recalculada na barra lateral quando proporção está ativa)
-largura_cm = float(st.session_state.get("largura_cm", largura_cm))
-if manter_proporcao:
-    altura_cm = max(10.0, min(500.0, largura_cm * (h_img / max(1, w_img))))
-else:
-    altura_cm = max(10.0, min(500.0, float(st.session_state.get("altura_cm", altura_cm_input))))
-
-area_cm2 = largura_cm * altura_cm
-area_m2 = area_cm2 / 10000.0
-total_ml = area_m2 * float(cobertura_ml_m2) * int(demaos)
-
-# Tamanho em pixels baseado na dimensão física e DPI
-largura_px = round(largura_cm / 2.54 * float(dpi))
-altura_px = round(altura_cm / 2.54 * float(dpi))
-tamanho_px = max(largura_px, altura_px)
-tamanho_px = max(500, min(8000, tamanho_px))
-
-st.sidebar.markdown("---")
-st.sidebar.markdown("**Valores calculados automaticamente**")
-st.sidebar.write(f"Largura: **{largura_cm:.1f} cm** ({largura_cm/100:.2f} m)")
-st.sidebar.write(f"Altura: **{altura_cm:.1f} cm** ({altura_cm/100:.2f} m)")
-st.sidebar.write(f"Área: **{area_cm2:.0f} cm²** ({area_m2:.2f} m²)")
-st.sidebar.write(f"Resolução: **{dpi} DPI** → **{largura_px} × {altura_px} px**")
-st.sidebar.write(f"Tinta acrílica estimada: **{total_ml:.1f} ml** ({demaos} demão{'s' if int(demaos)>1 else ''}, {cobertura_ml_m2:.0f} ml/m²/demão)")
-
-col1, col2 = st.columns(2)
-with col1:
+original, resultado = st.columns(2)
+with original:
     st.subheader("Imagem original")
-    st.image(imagem, width='stretch')
+    st.image(previa(imagem))
+    h, w = imagem.shape[:2]
+    if dpi_origem:
+        dx, dy = dpi_origem
+        st.caption(f"{w} × {h} px · DPI de origem: {dx:g} × {dy:g} · "
+                   f"Cada pixel mede {25.4 / dx:.3f} × {25.4 / dy:.3f} mm segundo o arquivo.")
+    else:
+        st.caption(f"{w} × {h} px · O arquivo não informa o DPI.")
 
-if not gerar:
-    st.warning(f"Ajuste as configurações e clique em **Gerar pintura por números**. Saída calculada: {largura_px}×{altura_px} px ({dpi} DPI) para {largura_cm:.1f}×{altura_cm:.1f} cm, tinta estimada {total_ml:.1f} ml.")
-    st.stop()
+chave = (hashlib.sha256(dados).digest(), nb_cores, tamanho_px)
+registro = st.session_state.get("pintura")
+if registro is None or registro[0] != chave:
+    st.session_state.pop("pintura", None)
+    st.session_state.pop("pdf_pintura", None)
+    if not gerar:
+        st.info("Clique em **Gerar pintura por números** para aplicar estas configurações.")
+        st.stop()
+    with st.spinner("Gerando a tela e identificando as cores..."):
+        tela = Canvas(imagem, nb_cores, save=False, pixel_size=tamanho_px)
+        tela.generate()
+    st.session_state["pintura"] = (chave, tela)
+else:
+    tela = registro[1]
 
-with st.spinner("Processando imagem..."):
-    tela = Canvas(img_np, nb_cores, plot=False, save=False, pixel_size=tamanho_px)
-    os_name = "".join(c if c.isalnum() or c in "-_" else "_" for c in arquivo.name.rsplit(".", 1)[0]).strip("_") or "imagem"
-    tela.namefile = os_name
-    canvas_img = tela.generate()
-    paleta_img = tela.display_colormap(total_ml=total_ml, largura_cm=largura_cm, altura_cm=altura_cm, dpi=int(dpi))
-    paleta = tela.palette_data()
-
-with col2:
+paleta = tela.palette_data()
+if ml_por_cor is not None:
+    total_ml = ml_por_cor * len(paleta)
+    st.sidebar.write(f"Total a preparar: **{total_ml:g} ml** para {len(paleta)} cor(es).")
+with resultado:
     st.subheader("Imagem quantizada")
-    st.image(tela.quantified_image, width='stretch')
+    st.image(previa(tela.quantified_image))
+    h, w = tela.canvas.shape
+    st.caption(f"Saída: {w} × {h} px · {len(paleta)} cor(es) na pintura.")
 
 st.subheader("Tela para pintar")
-st.image(canvas_img, width='stretch', clamp=True)
-
+st.image(previa(tela.canvas), clamp=True)
 st.subheader("Paleta de cores identificada")
-st.caption(
-    f"Dimensão física: {largura_cm:.1f} × {altura_cm:.1f} cm ({area_cm2/10000:.2f} m²) | "
-    f"Resolução: {dpi} DPI ({largura_px} × {altura_px} px) | "
-    f"Tinta acrílica estimada: {total_ml:.1f} ml ({demaos} demão{'s' if int(demaos)>1 else ''}). "
-    "Mistura para pintura manual: C=Ciano, M=Magenta, Y=Amarelo, P=Preto, B=Branco (percentuais heurísticos para referência)."
-)
+dominante = tela.cor_dominante()
+st.write(f"Cor dominante: **nº {dominante.numero} · {dominante.nome}** "
+         f"({dominante.percentual:.2f}% da imagem).")
+st.caption(f"Tela de {largura_cm:.2f} × {altura_cm:.2f} cm · {total_ml:.2f} ml de tinta. "
+           "As misturas de ciano, magenta, amarelo, preto e branco são aproximações para pintura manual.")
 linhas = []
 for cor in paleta:
-    m = cor.mistura
-    ml_cor = float(total_ml) * cor.percentual / 100.0
-    ml_parts = [ml_cor * x / 100.0 for x in m]
-    linhas.append(
-        {
-            "Nº": cor.numero,
-            "Cor": cor.nome,
-            "HEX": cor.hex,
-            "RGB": f"{cor.rgb[0]}, {cor.rgb[1]}, {cor.rgb[2]}",
-            "CMYK (%)": f"{cor.cmyk[0]:.0f}, {cor.cmyk[1]:.0f}, {cor.cmyk[2]:.0f}, {cor.cmyk[3]:.0f}",
-            "Mistura C,M,Y,P,B (%)": f"{m[0]:.1f}, {m[1]:.1f}, {m[2]:.1f}, {m[3]:.1f}, {m[4]:.1f}",
-            "Tinta cor (ml)": f"{ml_cor:.2f}",
-            "ml Ciano": f"{ml_parts[0]:.2f}",
-            "ml Magenta": f"{ml_parts[1]:.2f}",
-            "ml Amarelo": f"{ml_parts[2]:.2f}",
-            "ml Preto": f"{ml_parts[3]:.2f}",
-            "ml Branco": f"{ml_parts[4]:.2f}",
-            "Área (%)": f"{cor.percentual:.2f}",
-        }
-    )
-st.dataframe(linhas, width='stretch', hide_index=True)
+    volume, partes = cor.dosagem(total_ml, ml_por_cor)
+    linha = {
+        "Nº": cor.numero, "Cor": cor.nome, "HEX": cor.hex, "RGB": ", ".join(map(str, cor.rgb)),
+        "CMYK (%)": ", ".join(f"{v:.0f}" for v in cor.cmyk),
+        "Mistura C,M,Y,P,B (%)": ", ".join(f"{v:.1f}" for v in cor.mistura),
+        "Tinta cor (ml)": round(volume, 2), "Área (%)": round(cor.percentual, 2),
+    }
+    linha.update({f"ml {nome}": round(v, 2) for nome, v in zip(("Ciano", "Magenta", "Amarelo", "Preto", "Branco"), partes)})
+    linhas.append(linha)
+st.dataframe(linhas, hide_index=True)
 
-cols = st.columns(min(4, len(paleta)) or 1)
-for i, cor in enumerate(paleta):
-    with cols[i % len(cols)]:
-        swatch = np.full((70, 140, 3), cor.rgb, dtype=np.uint8)
-        ml_cor = float(total_ml) * cor.percentual / 100.0
-        st.image(swatch, caption=f"{cor.numero}. {cor.nome} ({cor.hex}) - {ml_cor:.1f} ml", width='stretch')
+with st.expander("Amostras de tinta por número"):
+    colunas_cores = st.columns(min(4, len(paleta)))
+    for i, cor in enumerate(paleta):
+        volume, _ = cor.dosagem(total_ml, ml_por_cor)
+        amostra = np.full((60, 140, 3), cor.rgb, dtype=np.uint8)
+        colunas_cores[i % len(colunas_cores)].image(
+            amostra, caption=f"{cor.numero}. {cor.nome} · {cor.hex} · {volume:.1f} ml",
+        )
 
-if paleta_img is not None:
-    st.subheader("Mapa de paleta (imagem)")
-    st.image(cv2.cvtColor(paleta_img, cv2.COLOR_BGR2RGB), width='stretch')
+if leitura:
+    st.subheader("Leitura artística da paleta")
+    ref_dominante = referencia_proxima(dominante.rgb)
+    st.write(f"No catálogo de Marcelo Claro, a cor dominante se aproxima de **{ref_dominante.nome}**. "
+             f"{ref_dominante.temas}")
+    st.caption("As associações de inspiração junguiana servem como pistas para interpretar a composição.")
+    with st.expander("Temas por cor e leituras do projeto de origem"):
+        for cor in paleta:
+            ref = referencia_proxima(cor.rgb)
+            st.write(f"**{cor.numero}. {ref.nome}** — {ref.temas}")
+        st.markdown("\n".join(f"- {titulo}" for titulo in LEITURAS))
+
+paleta_bgr = tela.display_colormap(total_ml, largura_cm, altura_cm, dpi, ml_por_cor=ml_por_cor)
+paleta_rgb = cv2.cvtColor(paleta_bgr, cv2.COLOR_BGR2RGB)
+st.subheader("Mapa de paleta (imagem)")
+st.image(paleta_rgb)
 
 st.subheader("Downloads")
-
-
-def img_bytes_rgb(arr_rgb, fmt="PNG"):
-    buf = io.BytesIO()
-    Image.fromarray(arr_rgb).save(buf, format=fmt)
-    return buf.getvalue()
-
-
-def img_bytes_gray(arr_gray, fmt="PNG"):
-    buf = io.BytesIO()
-    Image.fromarray(arr_gray).save(buf, format=fmt)
-    return buf.getvalue()
-
-
-csv = "numero,nome,hex,r,g,b,c,m,y,k,ciano_pct,magenta_pct,amarelo_pct,preto_pct,branco_pct,tinta_cor_ml,ml_ciano,ml_magenta,ml_amarelo,ml_preto,ml_branco,area_percentual,largura_cm,altura_cm,area_cm2,tinta_total_ml\n"
-for cor in paleta:
-    mist = cor.mistura
-    ml_cor = float(total_ml) * cor.percentual / 100.0
-    ml_parts = [ml_cor * x / 100.0 for x in mist]
-    csv += (
-        f"{cor.numero},{cor.nome},{cor.hex},{cor.rgb[0]},{cor.rgb[1]},{cor.rgb[2]},"
-        f"{cor.cmyk[0]},{cor.cmyk[1]},{cor.cmyk[2]},{cor.cmyk[3]},"
-        f"{mist[0]},{mist[1]},{mist[2]},{mist[3]},{mist[4]},"
-        f"{ml_cor:.4f},{ml_parts[0]:.4f},{ml_parts[1]:.4f},{ml_parts[2]:.4f},{ml_parts[3]:.4f},{ml_parts[4]:.4f},"
-        f"{cor.percentual},{largura_cm:.2f},{altura_cm:.2f},{area_cm2:.2f},{float(total_ml):.2f}\n"
-    )
-
+prefixo = "".join(c if c.isalnum() or c in "-_" else "_" for c in Path(arquivo.name).stem) or "imagem"
+formato = st.radio("Formato da tela e da imagem quantizada", ["PNG", "JPEG"], horizontal=True)
+ext = "png" if formato == "PNG" else "jpg"
+mime = "image/png" if formato == "PNG" else "image/jpeg"
 d1, d2, d3, d4 = st.columns(4)
-with d1:
-    st.download_button("Baixar tela (PNG)", img_bytes_gray(canvas_img), file_name=f"{os_name}-tela.png", mime="image/png", width='stretch')
-with d2:
-    st.download_button("Baixar quantizada (PNG)", img_bytes_rgb(tela.quantified_image), file_name=f"{os_name}-quantizada.png", mime="image/png", width='stretch')
-with d3:
-    if paleta_img is not None:
-        st.download_button("Baixar paleta (PNG)", img_bytes_rgb(cv2.cvtColor(paleta_img, cv2.COLOR_BGR2RGB)), file_name=f"{os_name}-paleta.png", mime="image/png", width='stretch')
-with d4:
-    st.download_button("Baixar paleta (CSV)", csv.encode("utf-8"), file_name=f"{os_name}-paleta.csv", mime="text/csv", width='stretch')
+d1.download_button(f"Baixar tela ({formato})", bytes_imagem(tela.canvas, formato),
+                   f"{prefixo}-tela.{ext}", mime)
+d2.download_button(f"Baixar quantizada ({formato})", bytes_imagem(tela.quantified_image, formato),
+                   f"{prefixo}-quantizada.{ext}", mime)
+d3.download_button("Baixar paleta (PNG)", bytes_imagem(paleta_rgb), f"{prefixo}-paleta.png", "image/png")
+d4.download_button("Baixar paleta (CSV)", csv_paleta(paleta, largura_cm, altura_cm, total_ml, ml_por_cor, leitura),
+                   f"{prefixo}-paleta.csv", "text/csv")
 
-st.subheader("Camadas separadas por cor (mapa de camadas)")
-st.caption(
-    "Cada camada mostra apenas as regiões de um número/cor, como um mapa topográfico por camadas. "
-    "Juntas, as camadas compõem a imagem quantizada."
-)
+chave_pdf = (chave, arquivo.name, largura_cm, altura_cm, total_ml, ml_por_cor, leitura)
+pdf = st.session_state.get("pdf_pintura")
+if pdf is None or pdf[0] != chave_pdf:
+    st.session_state.pop("pdf_pintura", None)
+    if st.button("Preparar relatório PDF"):
+        with st.spinner("Montando o guia A4..."):
+            conteudo = relatorio_pdf(tela, arquivo.name, largura_cm=largura_cm, altura_cm=altura_cm,
+                                     total_ml=total_ml, ml_por_cor=ml_por_cor, leitura_artistica=leitura)
+            pdf = (chave_pdf, conteudo)
+            st.session_state["pdf_pintura"] = pdf
+if pdf is not None and pdf[0] == chave_pdf:
+    st.download_button("Baixar relatório (PDF)", pdf[1], f"{prefixo}-guia.pdf", "application/pdf")
 
-def _preview_rgb(arr_rgb, max_lado=1200):
-    h, w = arr_rgb.shape[:2]
-    m = max(h, w)
-    if m <= max_lado:
-        return arr_rgb
-    escala = max_lado / float(m)
-    nw, nh = max(1, int(w * escala)), max(1, int(h * escala))
-    return cv2.resize(arr_rgb, (nw, nh), interpolation=cv2.INTER_AREA)
-
-ncols_camadas = 3
-cols_cam = st.columns(ncols_camadas)
-for i, camada in enumerate(tela.color_layers(incluir_numeros=True, largura_cm=largura_cm, altura_cm=altura_cm, incluir_svg=True)):
-    with cols_cam[i % ncols_camadas]:
-        preview = _preview_rgb(camada["imagem"])
-        st.image(
-            preview,
-            caption=f"Camada {camada['numero']}: {camada['nome']} ({camada['hex']})",
-            width='stretch',
-        )
-        dlc1, dlc2 = st.columns(2)
-        with dlc1:
-            st.download_button(
-                f"PNG {camada['numero']}",
-                img_bytes_rgb(camada["imagem"]),
-                file_name=f"{os_name}-camada-{camada['numero']:02d}.png",
-                mime="image/png",
-                key=f"dl_camada_png_{camada['numero']}",
-                width='stretch',
-            )
-        with dlc2:
-            st.download_button(
-                f"SVG {camada['numero']}",
-                camada.get("svg", "").encode("utf-8"),
-                file_name=f"{os_name}-camada-{camada['numero']:02d}.svg",
-                mime="image/svg+xml",
-                key=f"dl_camada_svg_{camada['numero']}",
-                width='stretch',
-            )
+st.subheader("Camadas separadas por cor")
+nomes = {0: "Todas as camadas", **{cor.numero: f"{cor.numero}. {cor.nome} ({cor.hex})" for cor in paleta}}
+numero = st.selectbox("Camada para visualizar e baixar", list(nomes), index=1, format_func=nomes.get)
+colunas = st.columns(3) if numero == 0 else [st.container()]
+for i, camada in enumerate(tela.color_layers(largura_cm=largura_cm, altura_cm=altura_cm,
+                                            incluir_svg=True, numero=numero or None)):
+    n = camada["numero"]
+    with colunas[i % len(colunas)]:
+        st.image(previa(camada["imagem"], 800), caption=f"Camada {n} · {camada['nome']} · {camada['hex']}")
+        st.download_button(f"PNG {n}", bytes_imagem(camada["imagem"]), f"{prefixo}-camada-{n:02d}.png",
+                           "image/png", key=f"dl_camada_png_{n}")
+        st.download_button(f"SVG {n}", camada["svg"].encode(), f"{prefixo}-camada-{n:02d}.svg",
+                           "image/svg+xml", key=f"dl_camada_svg_{n}")
